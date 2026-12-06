@@ -158,11 +158,22 @@ async function bootstrap() {
   await player.extractors.register(ModernYouTubeExtractor, {});
 
   // Registrasi DefaultExtractors (Spotify, SoundCloud Fallback, Apple Music)
-  await player.extractors.loadMulti(DefaultExtractors);
-  for (const ext of player.extractors.store.values()) {
-    ext.createBridgeQuery = (track) => cleanBridgeQuery(track.author, track.title);
-  }
-  console.log('✅ [AudioEngine]: Seluruh Extractor (Spotify, Modern YouTube HQ Bridge, & Native Stream) siap!');
+  // Registrasi DefaultExtractors (Spotify, SoundCloud Fallback, Apple Music)
+  let defaultExtractorsLoaded = false;
+  const ensureDefaultExtractors = async () => {
+    if (defaultExtractorsLoaded) return;
+    try {
+      await player.extractors.loadMulti(DefaultExtractors);
+      for (const ext of player.extractors.store.values()) {
+        ext.createBridgeQuery = (track) => cleanBridgeQuery(track.author, track.title);
+      }
+      defaultExtractorsLoaded = true;
+      console.log('✅ [AudioEngine]: Seluruh Extractor (Spotify, Modern YouTube HQ Bridge, & Native Stream) siap!');
+    } catch (extErr) {
+      console.warn('⚠️ [AudioEngine]: Gagal memuat DefaultExtractors saat awal (mungkin menunggu Wi-Fi), akan dicoba ulang saat online:', (extErr as Error)?.message || extErr);
+    }
+  };
+  await ensureDefaultExtractors();
 
   // 5. Pasang Event Listeners (Player Events, Slash Commands, & Prefix Playback Cepat)
   registerPlayerEvents(player);
@@ -176,26 +187,37 @@ async function bootstrap() {
   client.on('shardDisconnect', (event, shardId) => console.warn(`⚠️ [Discord Shard ${shardId} Disconnect]: code=${event.code}, reason=${event.reason}`));
   client.on('shardReconnecting', (shardId) => console.log(`🔄 [Discord Shard ${shardId} Reconnecting]...`));
   client.on('shardResume', (shardId, replayedEvents) => console.log(`▶️ [Discord Shard ${shardId} Resumed]: replayed ${replayedEvents} events`));
-  client.on('shardReady', (shardId) => console.log(`🔌 [Discord Shard ${shardId} Ready]: Connected to Discord Gateway!`));
+  client.on('shardReady', (shardId) => {
+    console.log(`🔌 [Discord Shard ${shardId} Ready]: Connected to Discord Gateway!`);
+    void ensureDefaultExtractors();
+  });
 
-  // 6. Built-in Health-Check HTTP Server untuk Cloud Worker 24/7 (Railway / Render)
+  // 6. Built-in Health-Check HTTP Server untuk Cloud Worker 24/7 & Status Lokal
   const port = Number(process.env.PORT) || 3000;
-  http
-    .createServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          status: 'online',
-          botTag: client.user?.tag || 'initializing',
-          guilds: client.guilds.cache.size,
-          uptimeSeconds: Math.floor(process.uptime()),
-          timestamp: new Date().toISOString(),
-        })
-      );
-    })
-    .listen(port, '0.0.0.0', () => {
-      console.log(`🌐 [HealthCheck]: Worker HTTP Server aktif di port ${port}`);
-    });
+  const bindHost =
+    process.env.BIND_HOST ||
+    (process.env.RAILWAY_ENVIRONMENT || process.env.RENDER || process.platform === 'linux'
+      ? '0.0.0.0'
+      : '127.0.0.1');
+  const healthServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        status: 'online',
+        botTag: client.user?.tag || 'initializing',
+        guilds: client.guilds.cache.size,
+        uptimeSeconds: Math.floor(process.uptime()),
+        memoryMB: Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10,
+        timestamp: new Date().toISOString(),
+      })
+    );
+  });
+  healthServer.on('error', (err: NodeJS.ErrnoException) => {
+    console.warn(`⚠️ [HealthCheck]: Port ${port} sedang terpakai (${err.code}), melewati health-check HTTP server.`);
+  });
+  healthServer.listen(port, bindHost, () => {
+    console.log(`🌐 [HealthCheck]: Worker HTTP Server aktif di http://${bindHost}:${port}`);
+  });
 
   // Penanganan Error Global agar bot tidak crash tiba-tiba di production
   process.on('unhandledRejection', (reason) => {
@@ -206,14 +228,22 @@ async function bootstrap() {
     console.error('⚠️ [Uncaught Exception]:', error);
   });
 
-  // 7. Login ke Discord Gateway
+  // 7. Login ke Discord Gateway (dengan auto-retry jika laptop baru nyala & menunggu Wi-Fi tersambung)
   console.log(`⏳ [Discord Gateway]: Menghubungkan client ke Discord Gateway (panjang token: ${token.length})...`);
-  try {
-    await client.login(token);
-    console.log('✅ [Discord Gateway]: client.login() handshake dikirim!');
-  } catch (loginErr) {
-    console.error('❌ [Discord Gateway Login Fatal Error]:', loginErr);
-    process.exit(1);
+  while (true) {
+    try {
+      await client.login(token);
+      console.log('✅ [Discord Gateway]: client.login() handshake dikirim!');
+      break;
+    } catch (loginErr) {
+      const errMsg = String((loginErr as Error)?.message || loginErr);
+      if (errMsg.includes('TokenInvalid') || errMsg.includes('DisallowedIntents')) {
+        console.error('❌ [Discord Gateway Login Fatal Error]:', loginErr);
+        process.exit(1);
+      }
+      console.warn(`⏳ [Discord Gateway]: Menunggu koneksi internet/Wi-Fi (${errMsg})... mencoba ulang dalam 10 detik.`);
+      await new Promise((resolve) => setTimeout(resolve, 10000));
+    }
   }
 }
 

@@ -20,9 +20,10 @@ build/
 # Local Runtime Data & Profile Overrides
 /data/
 
-# Logs
+# Logs & Local Background Service
 logs/
 *.log
+local-service/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

@@ -6,7 +6,7 @@
   "scripts": {
     "postinstall": "node scripts/patch-voip.js",
     "dev": "tsc --watch --preserveWatchOutput",
-    "build": "node scripts/patch-voip.js && tsc",
+    "build": "node scripts/patch-voip.js && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
     "start": "node --dns-result-order=ipv4first --max-http-header-size=65536 scripts/patch-voip.js && node --dns-result-order=ipv4first --max-http-header-size=65536 dist/index.js",
     "lint": "tsc --noEmit"
   },
