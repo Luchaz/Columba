@@ -10,6 +10,13 @@ import { Ytdl, Client, createPoTokenProvider, PoTokenProvider } from '@distube/y
 import YouTube, { Video } from 'youtube-sr';
 import { PassThrough, Readable } from 'stream';
 import { cleanBridgeQuery, fetchYouTubeOEmbed, sanitizeYouTubeUrl } from '../utils/smartSearch';
+import {
+  fetchYouTubeVideoDetailDirect,
+  findBestYouTubeStudioTrack,
+  normalizeWhitespace,
+  searchYouTubeMusicSongs,
+  searchYouTubeWebVideos,
+} from '../utils/youtubeDirectSearch';
 
 let ytdlInstance: Ytdl | null = null;
 let poTokenProviderPromise: Promise<PoTokenProvider | null> | null = null;
@@ -51,6 +58,7 @@ const UNWANTED_KEYWORDS = [
   'slowed',
   'reverb',
   'nightcore',
+  'chipmunk',
   'bass boost',
   'bass boosted',
   'bassboost',
@@ -58,7 +66,27 @@ const UNWANTED_KEYWORDS = [
   'tribute',
   'karaoke',
   'instrumental',
+  'minus one',
   'cover',
+  'rock version',
+  'metal version',
+  'pop punk',
+  'acoustic',
+  'akustik',
+  'unplugged',
+  'live at',
+  'live version',
+  'live session',
+  'koplo',
+  'dangdut',
+  'jedag jedug',
+  'breakbeat',
+  'bkb',
+  'edit',
+  'rework',
+  'dj ',
+  '8d',
+  '3d audio',
   '1 hour',
   '10 hours',
   'loop',
@@ -317,22 +345,17 @@ export class ModernYouTubeExtractor extends BaseExtractor {
         this.context.player.debug(`fetchYouTubeOEmbed failed: ${oembedErr}`);
       }
 
-      // B. Fallback 2: Coba via YouTube.getVideo (youtube-sr)
+      // B. Fallback 2: Coba via Direct InnerTube Detail (bebas crash browseId)
       try {
-        const v = await Promise.race([
-          YouTube.getVideo(sanitizedVideoUrl),
-          new Promise<null>((_, reject) =>
-            setTimeout(() => reject(new Error('YouTube.getVideo timeout (2.5s)')), 2500)
-          ),
-        ]);
+        const v = await fetchYouTubeVideoDetailDirect(sanitizedVideoUrl);
         if (v && v.title) {
           const track = new Track(this.context.player, {
             title: v.title,
             description: v.title,
-            author: v.channel?.name || 'YouTube',
+            author: v.author || 'YouTube',
             url: v.url || sanitizedVideoUrl,
-            thumbnail: v.thumbnail?.url || '',
-            duration: v.durationFormatted || Util.buildTimeCode(Util.parseMS(v.duration || 0)),
+            thumbnail: v.thumbnail || '',
+            duration: v.durationFormatted || '0:00',
             views: v.views || 0,
             requestedBy: context.requestedBy,
             source: 'youtube',
@@ -341,8 +364,8 @@ export class ModernYouTubeExtractor extends BaseExtractor {
           track.extractor = this;
           return this.createResponse(null, [track]);
         }
-      } catch (ytSrErr) {
-        this.context.player.debug(`YouTube.getVideo failed: ${ytSrErr}`);
+      } catch (directErr) {
+        this.context.player.debug(`fetchYouTubeVideoDetailDirect failed: ${directErr}`);
       }
 
       // C. Fallback 3: ytdl.getInfo dengan timeout 4000ms
@@ -386,15 +409,26 @@ export class ModernYouTubeExtractor extends BaseExtractor {
     }
 
     try {
-      const videos = await YouTube.search(cleanUrl, { limit: 10, type: 'video' });
-      const tracks = videos.map((v) => {
+      // Gabungkan Official YouTube Music Songs + YouTube Web Videos (bebas bug browseId)
+      const [ytmSongs, webVideos] = await Promise.all([
+        searchYouTubeMusicSongs(cleanUrl, 5),
+        searchYouTubeWebVideos(cleanUrl, 8),
+      ]);
+      const seen = new Set<string>();
+      const merged = [...ytmSongs, ...webVideos].filter((v) => {
+        if (seen.has(v.id)) return false;
+        seen.add(v.id);
+        return true;
+      });
+
+      const tracks = merged.map((v) => {
         const track = new Track(this.context.player, {
           title: v.title || 'YouTube Track',
           description: v.title || '',
-          author: v.channel?.name || 'YouTube',
+          author: v.author || 'YouTube',
           url: v.url,
-          thumbnail: v.thumbnail?.url || '',
-          duration: v.durationFormatted || Util.buildTimeCode(Util.parseMS(v.duration || 0)),
+          thumbnail: v.thumbnail || '',
+          duration: v.durationFormatted || Util.buildTimeCode(Util.parseMS(v.durationMS || 0)),
           views: v.views || 0,
           requestedBy: context.requestedBy,
           source: 'youtube',
@@ -421,7 +455,20 @@ export class ModernYouTubeExtractor extends BaseExtractor {
       try {
         const rawStream = await ytdl.download(streamUrl, {
           quality: 'highestaudio',
-          filter: (f: any) => Boolean(f.hasAudio && !f.hasVideo),
+          filter: [
+            // Prioritas 1: Audio-only kualitas studio (>= 96-160 kbps Opus/AAC) & bahasa asli (bukan AI auto-dubbed)
+            (f: any) =>
+              Boolean(
+                f.hasAudio &&
+                  !f.hasVideo &&
+                  (f.audioTrack?.audioIsDefault ?? true) &&
+                  (f.audioBitrate ?? 0) >= 96
+              ),
+            // Prioritas 2: Audio-only bahasa asli
+            (f: any) => Boolean(f.hasAudio && !f.hasVideo && (f.audioTrack?.audioIsDefault ?? true)),
+            // Prioritas 3: Fallback audio-only apa pun yang tersedia
+            (f: any) => Boolean(f.hasAudio && !f.hasVideo),
+          ],
           highWaterMark: 1024 * 1024 * 2,
         });
 
@@ -435,12 +482,14 @@ export class ModernYouTubeExtractor extends BaseExtractor {
 
         const pt = new PassThrough();
 
-        rawStream.once('error', (err) => {
+        rawStream.on('error', (err) => {
           if (!settled) {
             settled = true;
             clearTimeout(timer);
             rawStream.destroy();
             reject(err);
+          } else {
+            pt.destroy(err);
           }
         });
 
@@ -528,24 +577,18 @@ export class ModernYouTubeExtractor extends BaseExtractor {
   }
 
   async bridge(track: Track, sourceExtractor?: any): Promise<Readable | string | null> {
-    const author = (track.author || '').trim();
-    const title = track.title.trim();
+    const author = normalizeWhitespace(track.author || '');
+    const title = normalizeWhitespace(track.title || '');
 
-    // 1. PRIORITAS UTAMA: Bridging ke YouTube Official Studio Track
-    // Bersihkan operator minus/koma agar YouTube search menemukan video resmi studio dengan 100% akurasi
+    // 1. PRIORITAS UTAMA: Bridging ke YouTube Music Official Studio Master & InnerTube Direct Search
+    // Bebas crash browseId pada lagu multi-kolaborator dan menjamin versi studio resmi / varian akurat
     try {
       const query = sourceExtractor?.createBridgeQuery
         ? sourceExtractor.createBridgeQuery(track)
         : cleanBridgeQuery(author, title);
 
-      console.log(`🔍 [AudioEngine]: Mencari audio resmi di YouTube untuk "${author} - ${title}" (Query: "${query}")...`);
-      const searchVideos = await YouTube.search(query, { limit: 8, type: 'video' });
-      const bestVideo = findBestOfficialVideo(
-        searchVideos,
-        track.title,
-        track.author,
-        track.durationMS
-      );
+      console.log(`🔍 [AudioEngine]: Mencari audio resmi di YouTube Music/Studio untuk "${author} - ${title}" (Query: "${query}")...`);
+      const bestVideo = await findBestYouTubeStudioTrack(title, author, track.durationMS, query);
 
       if (bestVideo) {
         track.raw = {
@@ -554,15 +597,15 @@ export class ModernYouTubeExtractor extends BaseExtractor {
           bridgedYoutubeTitle: bestVideo.title,
         };
 
-        console.log(`✅ [AudioEngine]: Terhubung ke YouTube Studio Resmi: "${bestVideo.title}" (${bestVideo.durationFormatted})`);
+        const sourceTag = bestVideo.isOfficialMusic ? 'YouTube Music Master' : 'YouTube Resmi';
+        console.log(`✅ [AudioEngine]: Terhubung ke ${sourceTag}: "${bestVideo.title}" by "${bestVideo.author}" (${bestVideo.durationFormatted})`);
         return await this.downloadYouTubeVerified(bestVideo.url, 18000);
       }
     } catch (error) {
       console.warn(`⚠️ [AudioEngine]: YouTube bridge stream gagal (${(error as Error)?.message || error}). Beralih ke fallback tersaring di SoundCloud...`);
     }
 
-    // 2. FALLBACK CADANGAN: SoundCloud dengan STRICT ACCURACY FILTER
-    // Hanya jika YouTube tidak dapat diakses dan HANYA lagu yang lolos filter keaslian studio
+    // 2. FALLBACK CADANGAN: SoundCloud dengan STRICT ACCURACY FILTER (anti-edit, anti-cover, anti-remix)
     console.warn(`⚠️ [AudioEngine]: YouTube bridge tidak tersedia. Mencoba fallback tersaring di SoundCloud...`);
     const cleanTitle = title.replace(/[\(\[\{].*?[\)\]\}]/g, '').trim() || title;
     const scStream = await this.getSoundCloudAudio(cleanTitle, author, track.durationMS, track.requestedBy);

@@ -1,22 +1,30 @@
 import { User } from 'discord.js';
 import { Player, QueryType, SearchResult, Track, Util } from 'discord-player';
-import YouTube, { Video } from 'youtube-sr';
 import { cleanTrackTitle } from './lyricsFinder';
+import {
+  DirectVideoItem,
+  fetchYouTubeVideoDetailDirect,
+  normalizeWhitespace,
+  searchYouTubeWebVideos,
+} from './youtubeDirectSearch';
 
 /**
- * Membersihkan nama artis dan judul lagu dari karakter operator pencarian (- dan +)
- * agar query pencarian YouTube tidak mengecualikan kata kunci (exclusion filter)
+ * Membersihkan nama artis dan judul lagu dari karakter operator pencarian (- dan +) & spasi \u00A0
+ * tanpa membuang penanda versi penting dalam kurung (seperti Speed Up, Remix, Live, Acoustic).
  */
 export function cleanBridgeQuery(author: string, title: string): string {
-  const cleanA = (author || '')
+  const cleanA = normalizeWhitespace(author || '')
     .replace(/^(sped up \+ slowed|slowed \+ reverb|nightcore)[,\s]*/i, '')
     .replace(/[-+,\/\\>><<]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
-  const cleanT = (title || '')
-    .replace(/[-+,\/\\>><<]/g, ' ')
-    .replace(/[\(\[\{].*?[\)\]\}]/g, ' ')
+  const cleanT = normalizeWhitespace(title || '')
+    .replace(
+      /[\(\[\{]\s*(?:feat\.?|ft\.?|with|prod\.?|remaster(?:ed)?|explicit)[^)\]\}]*[\)\]\}]/gi,
+      ' '
+    )
+    .replace(/[-+,\/\\>><<\(\)\[\]\{\}]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -203,11 +211,11 @@ export async function fetchSpotifyPodcastMeta(url: string): Promise<SpotifyPodca
  * Menghindari trailer pendek, cuplikan 3 menit, atau video dengan durasi/judul tidak relevan.
  */
 export function findBestPodcastVideo(
-  videos: Video[],
+  videos: DirectVideoItem[],
   targetTitle: string,
   targetShow: string,
   targetDurationMS?: number
-): Video | null {
+): DirectVideoItem | null {
   if (!videos || videos.length === 0) return null;
 
   const targetSec = targetDurationMS ? Math.round(targetDurationMS / 1000) : 0;
@@ -224,12 +232,12 @@ export function findBestPodcastVideo(
     .split(/\s+/)
     .filter((w) => w.length > 2 && w !== 'podcast');
 
-  const scored: { video: Video; score: number }[] = [];
+  const scored: { video: DirectVideoItem; score: number }[] = [];
 
   for (const v of videos) {
     const vTitle = (v.title || '').toLowerCase();
-    const vChannel = (v.channel?.name || '').toLowerCase();
-    const vSec = v.duration ? Math.round(v.duration / 1000) : 0;
+    const vChannel = (v.author || '').toLowerCase();
+    const vSec = v.durationMS ? Math.round(v.durationMS / 1000) : 0;
 
     // 1. Jika podcast berdurasi panjang (misal >= 10 menit), tolak cuplikan pendek (< 5 menit)
     if (targetSec >= 600 && vSec > 0 && vSec < 300) {
@@ -338,14 +346,9 @@ export async function smartSearch(
       let durationFormatted = '0:00';
       let views = 0;
 
-      // Coba ambil durasi riil dengan race 1500ms agar progress bar & durasi antrean akurat
+      // Coba ambil durasi riil via Direct InnerTube (bebas crash browseId & cepat ~200ms)
       try {
-        const v = await Promise.race([
-          YouTube.getVideo(sanitizedUrl),
-          new Promise<null>((_, reject) =>
-            setTimeout(() => reject(new Error('YouTube.getVideo timeout (1.5s)')), 1500)
-          ),
-        ]);
+        const v = await fetchYouTubeVideoDetailDirect(sanitizedUrl);
         if (v?.durationFormatted) {
           durationFormatted = v.durationFormatted;
           views = v.views || 0;
@@ -395,7 +398,7 @@ export async function smartSearch(
           .trim();
 
         console.log(`🎙️ [PodcastEngine]: Menghubungkan podcast "${meta.show} - ${meta.title}" ke YouTube...`);
-        const searchVideos = await YouTube.search(ytBridgeQuery, { limit: 10, type: 'video' });
+        const searchVideos = await searchYouTubeWebVideos(ytBridgeQuery, 10);
         let bestVideo = findBestPodcastVideo(searchVideos, meta.title, meta.show, meta.durationMS);
 
         // Fallback jika format judul di Spotify dan YouTube memiliki perbedaan penulisan
@@ -406,7 +409,7 @@ export async function smartSearch(
 
           if (fallbackQuery && fallbackQuery.toLowerCase() !== ytBridgeQuery.toLowerCase()) {
             console.log(`🎙️ [PodcastEngine]: Mencoba pencarian alternatif: "${fallbackQuery}"...`);
-            const fallbackVideos = await YouTube.search(fallbackQuery, { limit: 10, type: 'video' });
+            const fallbackVideos = await searchYouTubeWebVideos(fallbackQuery, 10);
             bestVideo = findBestPodcastVideo(fallbackVideos, meta.title, meta.show, meta.durationMS);
           }
         }
@@ -419,7 +422,7 @@ export async function smartSearch(
             description: `${meta.show} • ${meta.title}`,
             author: meta.show,
             url: bestVideo.url,
-            thumbnail: meta.thumbnail || bestVideo.thumbnail?.url || '',
+            thumbnail: meta.thumbnail || bestVideo.thumbnail || '',
             duration: bestVideo.durationFormatted || (meta.durationMS ? Util.buildTimeCode(Util.parseMS(meta.durationMS)) : '0:00'),
             views: bestVideo.views || 0,
             requestedBy,
@@ -462,12 +465,21 @@ export async function smartSearch(
       requestedBy,
     });
 
-    // Perbaiki URL per-lagu untuk Spotify Playlist agar masing-masing punya link track Spotify asli
+    // Perbaiki URL per-lagu & normalisasi spasi non-breaking (\u00A0) untuk Spotify Playlist/Album
     if (result.hasTracks()) {
       for (const track of result.tracks) {
-        const rawSource = (track.raw as Record<string, any>)?.source;
-        const uri: string | undefined = rawSource?.uri;
-        if (uri && uri.startsWith('spotify:track:')) {
+        track.title = normalizeWhitespace(track.title);
+        track.author = normalizeWhitespace(track.author);
+
+        const rawObj = (track.raw as Record<string, any>) || {};
+        const metaObj = ((track as any).metadata as Record<string, any>) || {};
+        const uri: string | undefined =
+          rawObj?.metadata?.source?.uri ||
+          metaObj?.source?.uri ||
+          rawObj?.source?.uri ||
+          rawObj?.uri;
+
+        if (typeof uri === 'string' && uri.startsWith('spotify:track:')) {
           const trackId = uri.split(':')[2];
           if (trackId) {
             track.url = `https://open.spotify.com/track/${trackId}`;

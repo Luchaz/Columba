@@ -166,6 +166,11 @@ async function bootstrap() {
       await player.extractors.loadMulti(DefaultExtractors);
       for (const ext of player.extractors.store.values()) {
         ext.createBridgeQuery = (track) => cleanBridgeQuery(track.author, track.title);
+        // Pastikan hanya ModernYouTubeExtractor yang menangani audio bridging
+        // agar SoundCloudExtractor bawaan tidak memutar lagu acak tanpa filter keaslian!
+        if (ext.identifier !== ModernYouTubeExtractor.identifier) {
+          ext.bridge = async () => null;
+        }
       }
       defaultExtractorsLoaded = true;
       console.log('✅ [AudioEngine]: Seluruh Extractor (Spotify, Modern YouTube HQ Bridge, & Native Stream) siap!');
@@ -183,7 +188,14 @@ async function bootstrap() {
 
   // Pasang listener gateway diagnostik untuk logging status koneksi
   client.on('error', (err) => console.error('❌ [Discord Client Error]:', err));
-  client.on('shardError', (err, shardId) => console.error(`❌ [Discord Shard ${shardId} Error]:`, err));
+  client.on('shardError', (err, shardId) => {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+      console.warn(`⏳ [Discord Shard ${shardId}]: Koneksi Wi-Fi terputus sementara (${err.message})`);
+      return;
+    }
+    console.error(`❌ [Discord Shard ${shardId} Error]:`, err);
+  });
   client.on('shardDisconnect', (event, shardId) => console.warn(`⚠️ [Discord Shard ${shardId} Disconnect]: code=${event.code}, reason=${event.reason}`));
   client.on('shardReconnecting', (shardId) => console.log(`🔄 [Discord Shard ${shardId} Reconnecting]...`));
   client.on('shardResume', (shardId, replayedEvents) => console.log(`▶️ [Discord Shard ${shardId} Resumed]: replayed ${replayedEvents} events`));
